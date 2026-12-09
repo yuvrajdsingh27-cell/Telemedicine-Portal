@@ -1,127 +1,96 @@
-"""Patient home: next appointment, health snapshot, medications and activity."""
+"""Doctor home: today's agenda, practice KPIs and trends."""
 from __future__ import annotations
 
-import plotly.graph_objects as go
+import plotly.express as px
 import streamlit as st
 
-from core import appointments as appts
-from core import clinical, comms, config, nav, ui, users
-from core.timeutil import greeting, nice_dt, relative
+from core import analytics, appointments as appts
+from core import config, nav, ui, users
+from core.timeutil import greeting, nice_date, relative
 
 
 def render() -> None:
     user = nav.require_user()
-    prof = users.patient_profile(user["id"])
-    upcoming = appts.for_patient(user["id"], "upcoming")
-    latest = clinical.latest_vitals(user["id"])
-    meds = clinical.active_medications(user["id"])
-    unread = comms.unread_messages(user["id"])
+    prof = users.doctor_profile(user["id"])
+    k = analytics.doctor_kpis(user["id"])
+    today = appts.for_doctor(user["id"], "today")
 
-    ui.hero(
-        f"{greeting()}, {user['full_name'].split()[0]} 👋",
-        "Here's your health at a glance. Book a doctor in minutes or pick up where you left off.",
-        eyebrow=f"{config.APP_NAME} · Patient portal",
-        chips=[f"🩸 {prof['blood_group']}" if prof.get("blood_group") not in (None, "", "Unknown") else "🩸 Add blood group",
-               f"⚖️ BMI {prof['bmi']}" if prof.get("bmi") else "⚖️ Add height & weight",
-               f"⚠️ Allergy: {prof['allergies']}" if prof.get("allergies") else "✅ No known allergies"],
-    )
+    if not prof.get("is_verified"):
+        st.warning("Your profile is awaiting admin verification. Patients can't book you until it's approved.", icon="⏳")
 
-    in_range = sum(1 for k in ("systolic", "diastolic", "heart_rate", "glucose", "spo2", "temperature")
-                   if clinical.vital_status(k, latest.get(k))[1] == "green")
+    ui.hero(f"{greeting()}, {user['full_name']}",
+            f"You have {sum(1 for a in today if a['status'] == 'confirmed')} consultation(s) left today. "
+            "Everything you need — notes, history, prescriptions — is one click away.",
+            eyebrow=f"{prof.get('specialty', 'Doctor')} · {prof.get('hospital') or config.APP_NAME}",
+            chips=[f"⭐ {k['rating']:.1f} rating ({k['reviews']} reviews)", f"👥 {k['patients']} patients",
+                   f"✅ {k['completed']} consultations"])
+
     ui.stat_row([
-        {"label": "Upcoming visits", "value": len(upcoming), "icon": "event_available", "tone": "teal",
-         "sub": nice_dt(upcoming[0]["scheduled_at"]) if upcoming else "Nothing scheduled"},
-        {"label": "Active medicines", "value": len(meds), "icon": "medication", "tone": "indigo", "sub": "Last 30 days"},
-        {"label": "Vitals in range", "value": f"{in_range}/6", "icon": "monitor_heart", "tone": "rose",
-         "sub": "Latest readings"},
-        {"label": "Messages", "value": unread, "icon": "forum", "tone": "amber", "sub": "Unread"},
+        {"label": "Today", "value": k["today"], "icon": "today", "tone": "teal", "sub": "Appointments"},
+        {"label": "Upcoming", "value": k["upcoming"], "icon": "event_upcoming", "tone": "indigo", "sub": "Confirmed"},
+        {"label": "This month", "value": ui.money(k["earnings_month"]), "icon": "account_balance_wallet", "tone": "green",
+         "sub": "Consultation earnings"},
+        {"label": "Lifetime", "value": ui.money(k["earnings_total"]), "icon": "savings", "tone": "amber",
+         "sub": f"{k['completed']} completed"},
     ])
     st.write("")
 
-    left, right = st.columns([1.35, 1], gap="large")
-    with left:
-        with ui.card("next"):
-            st.markdown("#### Next consultation")
-            if upcoming:
-                a = upcoming[0]
-                ok, why = appts.can_join(a)
+    left, right = st.columns([1.25, 1], gap="large")
+    with left, ui.card("agenda"):
+        st.markdown("#### Today's agenda")
+        if not today:
+            ui.empty("No consultations today", "Enjoy the breather — or open more slots in Schedule.", "event_available")
+        for a in today:
+            c1, c2 = st.columns([2.4, 1.2], vertical_alignment="center")
+            with c1:
+                t = a["scheduled_at"][11:16]
+                pills = ui.status_badge(a["status"]) + ui.badge(config.CONSULT_MODES.get(a["mode"], a["mode"]), "indigo")
+                if a["status"] == "confirmed":
+                    pills += ui.badge(relative(a["scheduled_at"]), "gray")
                 ui.html_block(
-                    ui.person_row(a["doctor_name"], a["doctor_color"], f"{a['specialty']} · {a['qualification'] or ''}",
-                                  f'<div class="cs-pill-row">{ui.badge(nice_dt(a["scheduled_at"]), "teal", "schedule")}'
-                                  f'{ui.badge(config.CONSULT_MODES.get(a["mode"], a["mode"]), "indigo", "videocam")}'
-                                  f'{ui.badge(relative(a["scheduled_at"]), "gray")}</div>', 56)
+                    f'<div style="display:flex;gap:14px;align-items:center;">'
+                    f'<div style="font-weight:800;color:#0F766E;min-width:52px;">{t}</div>'
+                    + ui.person_row(a["patient_name"], a["patient_color"], a.get("reason") or "",
+                                    f'<div class="cs-pill-row">{pills}</div>', 42) + "</div>"
                 )
-                if a.get("reason"):
-                    st.caption(f"Reason: {a['reason']}")
-                b1, b2, b3 = st.columns(3)
-                if b1.button("Join call", type="primary", icon=":material/videocam:", disabled=not ok,
-                             help=why, width="stretch"):
-                    nav.go("video", active_appt=a["id"])
-                if b2.button("Message", icon=":material/chat:", width="stretch"):
-                    nav.go("messages", chat_with=a["doctor_id"])
-                if b3.button("Manage", icon=":material/edit_calendar:", width="stretch"):
-                    nav.go("appointments")
-            else:
-                ui.empty("No upcoming consultations", "Find a specialist and book a slot that suits you.", "event_busy")
-                if st.button("Find a doctor", type="primary", icon=":material/search:"):
-                    nav.go("find_doctor")
-
-        with ui.card("bp"):
-            st.markdown("#### Blood pressure trend")
-            df = clinical.vitals_frame(user["id"], days=60)
-            df = df.dropna(subset=["systolic", "diastolic"]) if not df.empty else df
-            if df.empty:
-                ui.empty("No readings yet", "Log your vitals to see trends here.", "monitor_heart")
-            else:
-                fig = go.Figure()
-                fig.add_hrect(y0=90, y1=120, fillcolor="#10B981", opacity=0.07, line_width=0)
-                fig.add_trace(go.Scatter(x=df["recorded_at"], y=df["systolic"], name="Systolic", mode="lines+markers",
-                                         line=dict(width=3, shape="spline"), marker=dict(size=5)))
-                fig.add_trace(go.Scatter(x=df["recorded_at"], y=df["diastolic"], name="Diastolic", mode="lines+markers",
-                                         line=dict(width=3, shape="spline"), marker=dict(size=5)))
-                ui.chart(ui.style_fig(fig, 280), key="dash_bp")
-                label, tone = clinical.bp_category(df.iloc[-1]["systolic"], df.iloc[-1]["diastolic"])
-                ui.html_block(f"Latest: <b>{int(df.iloc[-1]['systolic'])}/{int(df.iloc[-1]['diastolic'])} mmHg</b> &nbsp;"
-                              + ui.badge(label, tone))
+            with c2:
+                if a["status"] == "confirmed":
+                    ok, why = appts.can_join(a)
+                    if st.button("Start", key=f"st{a['id']}", type="primary" if ok else "secondary",
+                                 icon=":material/play_circle:", width="stretch", help=why):
+                        nav.go("consult", consult_appt=a["id"])
+                elif a["status"] == "completed":
+                    st.caption("✅ Done")
+            st.divider()
 
     with right:
-        with ui.card("vitals_snap"):
-            st.markdown("#### Health snapshot")
-            rows = ""
-            for key in ("heart_rate", "spo2", "glucose", "temperature", "weight"):
-                meta = clinical.VITAL_META[key]
-                val = latest.get(key)
-                label, tone = clinical.vital_status(key, val)
-                shown = f"{val:g} {meta['unit']}" if val is not None else "—"
-                rows += (f'<div class="cs-kv"><span>{meta["icon"]} {ui.esc(meta["label"])}</span>'
-                         f'<span>{ui.esc(shown)} &nbsp;{ui.badge(label, tone)}</span></div>')
-            ui.html_block(rows)
-            if st.button("Log today's vitals", icon=":material/add_chart:", width="stretch"):
-                nav.go("vitals")
-
-        with ui.card("meds"):
-            st.markdown("#### Current medicines")
-            if meds:
-                for m in meds[:5]:
-                    ui.html_block(
-                        f'<div class="cs-kv"><span>💊 <b style="color:#0F172A">{ui.esc(m["medicine"])}</b><br/>'
-                        f'<span class="cs-note">{ui.esc(m["dosage"])} · {ui.esc(m["frequency"])}</span></span>'
-                        f'<span class="cs-note">{ui.esc(m["duration"])}</span></div>'
-                    )
+        with ui.card("trend"):
+            st.markdown("#### Consultations · last 30 days")
+            df = analytics.appointments_daily(30, user["id"])
+            if df.empty:
+                st.caption("No data yet.")
             else:
-                ui.empty("No active prescriptions", "", "medication")
-
-        with ui.card("quick"):
-            st.markdown("#### Quick actions")
-            q1, q2 = st.columns(2)
-            if q1.button("Symptom check", icon=":material/psychology_alt:", width="stretch"):
-                nav.go("symptoms")
-            if q2.button("Upload report", icon=":material/upload_file:", width="stretch"):
-                nav.go("records")
-            q3, q4 = st.columns(2)
-            if q3.button("Prescriptions", icon=":material/prescriptions:", width="stretch"):
-                nav.go("prescriptions")
-            if q4.button("Invoices", icon=":material/receipt_long:", width="stretch"):
-                nav.go("billing")
-
-    ui.medical_disclaimer()
+                df["status"] = df["status"].str.replace("_", " ").str.title()
+                fig = px.bar(df, x="day", y="n", color="status",
+                             color_discrete_map={"Completed": "#0D9488", "Confirmed": "#6366F1",
+                                                 "Cancelled": "#F43F5E", "No Show": "#94A3B8"})
+                fig.update_traces(marker_line_width=0)
+                ui.chart(ui.style_fig(fig, 260), key="doc_trend")
+        with ui.card("modes"):
+            st.markdown("#### Consultation mix")
+            m = analytics.mode_split(user["id"])
+            if not m.empty:
+                m["mode"] = m["mode"].map(config.CONSULT_MODES).fillna(m["mode"])
+                fig = px.pie(m, names="mode", values="n", hole=0.65)
+                fig.update_traces(textinfo="percent", textposition="inside", insidetextfont=dict(color="#fff"))
+                ui.chart(ui.style_fig(fig, 260), key="doc_modes")
+        with ui.card("reviews"):
+            st.markdown("#### Latest reviews")
+            revs = users.doctor_reviews(user["id"], 4)
+            if not revs:
+                st.caption("No reviews yet.")
+            for r in revs:
+                st.markdown(f"{'★' * r['rating']}{'☆' * (5 - r['rating'])} · **{r['patient_name'].split()[0]}** "
+                            f"<span class='cs-note'>{nice_date(r['created_at'])}</span>", unsafe_allow_html=True)
+                if r["comment"]:
+                    st.caption(r["comment"])
